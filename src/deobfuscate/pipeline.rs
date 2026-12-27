@@ -159,6 +159,19 @@ pub(super) fn print(program: &Program<'_>) -> String {
     Codegen::new().with_options(options).build(program).code
 }
 
+fn skipped(name: &str) -> bool {
+    static SKIP: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    SKIP.get_or_init(|| {
+        std::env::var("CFSOLVE_SKIP_STEPS").ok().map(|value| value.split(',').map(str::to_owned).collect()).unwrap_or_default()
+    }).iter().any(|step| step == name)
+}
+
+fn debug_phase(phase: &str, started: std::time::Instant) {
+    if std::env::var_os("CFSOLVE_PHASE").is_some() {
+        eprintln!("phase {phase}: {:.1} ms", started.elapsed().as_secs_f64() * 1000.0);
+    }
+}
+
 /// Runs a step unless it already left the current program version unchanged.
 fn apply<'a>(
     program: &mut Program<'a>,
@@ -167,7 +180,7 @@ fn apply<'a>(
     version: &mut u64,
     unchanged: &mut HashMap<&'static str, u64>,
 ) -> bool {
-    if unchanged.get(step.name) == Some(version) {
+    if unchanged.get(step.name) == Some(version) || skipped(step.name) {
         return false;
     }
     let before = cfg!(test).then(|| program.clone_in_with_semantic_ids(analysis.allocator()));
@@ -201,10 +214,15 @@ fn settle<'a>(
 ) -> Option<Unconverged> {
     let mut unchanged = HashMap::default();
     let mut version = 0;
-    for _ in 0..MAX_ROUNDS {
-        let before = print(program);
+    let max_rounds = std::env::var("CFSOLVE_ROUNDS").ok().and_then(|value| value.parse().ok()).unwrap_or(MAX_ROUNDS);
+    let skip_compare = std::env::var_os("CFSOLVE_NO_PRINT_EQ").is_some();
+    for round in 0..max_rounds {
+        let round_started = std::time::Instant::now();
+        let before = if skip_compare { String::new() } else { print(program) };
+        debug_phase("print-before", round_started);
         let mut changed = false;
         for step in steps.clone() {
+            let _ = round;
             changed |= apply(program, analysis, step, &mut version, &mut unchanged);
         }
         if cleanup {
@@ -218,27 +236,45 @@ fn settle<'a>(
                 }
             }
         }
-        if !changed || print(program) == before {
+        if skip_compare {
+            if !changed {
+                return None;
+            }
+        } else if !changed || print(program) == before {
             return None;
         }
     }
-    Some(Unconverged { rounds: MAX_ROUNDS })
+    Some(Unconverged { rounds: max_rounds })
 }
 
 /// Runs every rewrite, then hygiene, and prints the result.
 fn rewrite<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) -> Deobfuscated {
-    let unconverged = settle(program, analysis, DECODE.iter().chain(LATER), true);
+    let only_decode = std::env::var_os("CFSOLVE_ONLY_DECODE").is_some();
+    let started = std::time::Instant::now();
+    let unconverged = if only_decode {
+        settle(program, analysis, DECODE.iter(), false)
+    } else {
+        settle(program, analysis, DECODE.iter().chain(LATER), true)
+    };
+    debug_phase("settle", started);
+    let hygiene_started = std::time::Instant::now();
     hygiene::run(program, analysis);
+    debug_phase("hygiene", hygiene_started);
+    let print_started = std::time::Instant::now();
+    let text = print(program);
+    debug_phase("print-final", print_started);
     Deobfuscated {
-        text: print(program),
+        text,
         unconverged,
     }
 }
 
 /// Deobfuscates a classic challenge script.
 pub fn deobfuscate(source: String) -> Result<Deobfuscated> {
+    let parse_started = std::time::Instant::now();
     let allocator = Allocator::default();
     let (mut program, mut analysis) = parse(&allocator, &source)?;
+    debug_phase("parse", parse_started);
     let deobfuscated = rewrite(&mut program, &mut analysis);
     profiling::report("deobfuscation");
     Ok(deobfuscated)
