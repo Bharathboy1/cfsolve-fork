@@ -108,3 +108,4 @@ debug = false
 # inline across them. Dependencies keep their default settings and cached artifacts.
 [profile.release.package.cfsolve]
 codegen-units = 1
+lto = "fat"
