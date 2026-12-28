@@ -435,13 +435,16 @@ impl<'a> VisitMut<'a> for Split<'_, 'a> {
                 && let Expression::ArrayExpression(literal) = &assignment.right
             {
                 let mut initial = self.initial(array, literal);
-                *expression = if initial.len() > 1 {
+                let mut replacement = if initial.len() > 1 {
                     Expression::new_sequence_expression(assignment.span, initial, self.analysis)
                 } else {
                     initial
                         .pop()
                         .unwrap_or_else(|| void_zero(assignment.span, &self.analysis.ast))
                 };
+                // The cloned initializer values may still reference other split arrays.
+                self.visit_expression(&mut replacement);
+                *expression = replacement;
                 return;
             }
         }
