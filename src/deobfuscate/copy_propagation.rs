@@ -29,12 +29,22 @@ use super::{HashMap, HashSet, ast, removal};
 type Values<'a> = Rc<HashMap<Id, Option<&'a Expression<'a>>>>;
 
 pub(super) fn run<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) -> bool {
+    let mode = std::env::var("CFSOLVE_COPY_PROP_MODE").unwrap_or_default();
+    let mode = mode.trim().to_ascii_lowercase();
+    if mode == "off" || mode == "skip" {
+        return false;
+    }
+    let linear = matches!(mode.as_str(), "linear" | "linear_constants" | "linear-constants");
+    let constants_only = matches!(mode.as_str(), "constants" | "constants_only" | "constants-only");
+    let allow_identifiers = !constants_only && !matches!(mode.as_str(), "linear_constants" | "linear-constants");
     let mut propagate = Propagate {
         analysis,
         hoisting: Hoisting::default(),
         functions: HashSet::default(),
         replaced: HashMap::default(),
         changed: false,
+        linear,
+        allow_identifiers,
     };
     propagate.visit_program(program);
     let unread = removal::unread(&propagate.replaced, analysis);
@@ -48,6 +58,8 @@ struct Propagate<'b, 'a> {
     functions: HashSet<Id>,
     replaced: HashMap<Id, usize>,
     changed: bool,
+    linear: bool,
+    allow_identifiers: bool,
 }
 
 impl<'a> Hoisted<'a> for Propagate<'_, 'a> {
@@ -71,21 +83,27 @@ impl<'a> Propagate<'_, 'a> {
         if !bindings.is_written_once(&id) || bindings.is_mapped_parameter(&id) {
             return;
         }
-        let stable = match value.get_inner_expression() {
-            Expression::Identifier(reference) => {
-                self.analysis.id(reference).is_some_and(|source| {
-                    self.functions.contains(&source)
-                        || self.hoisting.facts.contains_key(&source)
-                        || (bindings.is_parameter(&source) && bindings.is_never_written(&source))
-                })
+        let stable = if !self.allow_identifiers {
+            ast::is_constant(value.get_inner_expression())
+        } else {
+            match value.get_inner_expression() {
+                Expression::Identifier(reference) => {
+                    self.analysis.id(reference).is_some_and(|source| {
+                        self.functions.contains(&source)
+                            || self.hoisting.facts.contains_key(&source)
+                            || (bindings.is_parameter(&source) && bindings.is_never_written(&source))
+                    })
+                }
+                value => ast::is_constant(value),
             }
-            value => ast::is_constant(value),
         };
         let value = stable.then(|| self.analysis.save(value));
         if stable {
             self.replaced.entry(id).or_default();
         }
-        Rc::make_mut(&mut self.hoisting.facts).insert(id, value);
+        if stable || self.allow_identifiers {
+            Rc::make_mut(&mut self.hoisting.facts).insert(id, value);
+        }
     }
 }
 
@@ -137,7 +155,24 @@ impl<'a> VisitMut<'a> for Propagate<'_, 'a> {
                 self.functions.insert(id);
             }
         }
-        hoisting::statements(self, statements, Self::unconditional_statement);
+        if self.linear {
+            // Conservative mode: hoisted functions only see facts valid on entry, and facts
+            // advance only through unconditional ordinary statements in source order.
+            for statement in statements.iter_mut() {
+                if matches!(statement, Statement::FunctionDeclaration(_)) {
+                    self.hoisting.facts = outer.clone();
+                    self.visit_statement(statement);
+                }
+            }
+            self.hoisting.facts = outer.clone();
+            for statement in statements.iter_mut() {
+                if !matches!(statement, Statement::FunctionDeclaration(_)) {
+                    Self::unconditional_statement(self, statement);
+                }
+            }
+        } else {
+            hoisting::statements(self, statements, Self::unconditional_statement);
+        }
         self.hoisting.facts = outer;
     }
 
