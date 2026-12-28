@@ -154,6 +154,7 @@ fn analyze<'a>(
 pub(super) fn print(program: &Program<'_>) -> String {
     let options = CodegenOptions {
         comments: CommentOptions::disabled(),
+        minify: std::env::var_os("CFSOLVE_MINIFY").is_some(),
         ..CodegenOptions::default()
     };
     Codegen::new().with_options(options).build(program).code
@@ -258,7 +259,9 @@ fn rewrite<'a>(program: &mut Program<'a>, analysis: &mut Analysis<'a>) -> Deobfu
     };
     debug_phase("settle", started);
     let hygiene_started = std::time::Instant::now();
-    hygiene::run(program, analysis);
+    if std::env::var_os("CFSOLVE_NO_HYGIENE").is_none() {
+        hygiene::run(program, analysis);
+    }
     debug_phase("hygiene", hygiene_started);
     let print_started = std::time::Instant::now();
     let text = print(program);
